@@ -4,7 +4,6 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -12,9 +11,293 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: 8.5
-      - run: unzip IosStatusBar.zip
-      - run: cd IosStatusBar && gradle assembleDebug
+      - name: Proje dosyalarini olustur
+        run: |
+          mkdir -p app/src/main/java/com/xtech/iosstatusbar
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "IosStatusBar"
+          include(":app")
+          EOF
+          cat > build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application' version '8.2.2' apply false
+              id 'org.jetbrains.kotlin.android' version '1.9.22' apply false
+          }
+          EOF
+          cat > gradle.properties <<'EOF'
+          android.useAndroidX=true
+          EOF
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application'; id 'org.jetbrains.kotlin.android' }
+          android {
+              namespace 'com.xtech.iosstatusbar'
+              compileSdk 34
+              defaultConfig { applicationId "com.xtech.iosstatusbar"; minSdk 26; targetSdk 34; versionCode 1; versionName "1.0" }
+              compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+              kotlinOptions { jvmTarget = '17' }
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE"/>
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+              <uses-permission android:name="android.permission.ACCESS_WIFI_STATE"/>
+              <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
+              <uses-permission android:name="android.permission.READ_PHONE_STATE"/>
+              <application android:label="iOS Status Bar" android:theme="@android:style/Theme.DeviceDefault.Light.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+                  <service android:name=".StatusBarService" android:exported="false" android:foregroundServiceType="specialUse">
+                      <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="status bar overlay"/>
+                  </service>
+              </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/com/xtech/iosstatusbar/IosStatusBarView.kt <<'EOF'
+          package com.xtech.iosstatusbar
+
+          import android.content.Context
+          import android.graphics.*
+          import android.view.View
+
+          class IosStatusBarView(ctx: Context) : View(ctx) {
+              var timeText = ""
+              var battery = 100
+              var charging = false
+              var saver = false
+              var wifiLevel = -1
+              var signal = 4
+              var netType = ""
+              var textColor = Color.WHITE
+              private val p = Paint(Paint.ANTI_ALIAS_FLAG)
+              private val clip = Path()
+              private fun dp(v: Float) = v * resources.displayMetrics.density
+              private fun u(v: Float) = dp(v) * 1.18f
+
+              override fun onDraw(c: Canvas) {
+                  // Arka plan tamamen şeffaf: hiçbir şey çizilmez
+                  val cy = height / 2f
+                  val bold = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+
+                  // Saat
+                  p.style = Paint.Style.FILL; p.color = textColor; p.alpha = 255
+                  p.typeface = bold; p.textSize = dp(17f); p.textAlign = Paint.Align.LEFT
+                  c.drawText(timeText, dp(36f), cy - (p.fontMetrics.ascent + p.fontMetrics.descent) / 2f, p)
+
+                  var x = width - dp(30f)
+
+                  // Pil ucu
+                  val nub = u(2f)
+                  x -= nub
+                  p.color = textColor; p.alpha = 110
+                  c.drawRoundRect(x, cy - u(2.4f), x + nub, cy + u(2.4f), nub, nub, p)
+
+                  // Pil (yazısız): şarjda yeşil, tasarruf modunda sarı, azken kırmızı
+                  val fillColor = when {
+                      charging -> Color.rgb(48, 209, 88)
+                      saver -> Color.rgb(255, 214, 10)
+                      battery <= 20 -> Color.rgb(255, 69, 58)
+                      else -> textColor
+                  }
+                  val bw = u(27f); val bh = u(13.5f)
+                  val r = RectF(x - bw, cy - bh / 2, x, cy + bh / 2)
+                  p.color = textColor; p.alpha = 90
+                  c.drawRoundRect(r, u(4.5f), u(4.5f), p)
+                  clip.reset(); clip.addRoundRect(r, u(4.5f), u(4.5f), Path.Direction.CW)
+                  c.save(); c.clipPath(clip)
+                  p.color = fillColor; p.alpha = 255
+                  c.drawRect(r.left, r.top, r.left + r.width() * battery.coerceIn(0, 100) / 100f, r.bottom, p)
+                  c.restore()
+                  x = r.left - u(7f)
+
+                  // Wi-Fi varsa wifi, yoksa şebeke türü (5G / LTE / 3G)
+                  if (wifiLevel >= 0) {
+                      val cx = x - u(8.5f); val by = cy + u(6.1f)
+                      p.color = textColor; p.style = Paint.Style.FILL; p.alpha = 255
+                      // ters üçgen (dilim) nokta
+                      c.drawArc(RectF(cx - u(4f), by - u(4f), cx + u(4f), by + u(4f)), 225f, 90f, true, p)
+                      // iki çizgi
+                      p.style = Paint.Style.STROKE; p.strokeWidth = u(2.2f); p.strokeCap = Paint.Cap.ROUND
+                      val radii = floatArrayOf(u(8.2f), u(12f))
+                      for (i in 0..1) {
+                          p.alpha = if (wifiLevel >= i + 1) 255 else 80
+                          c.drawArc(RectF(cx - radii[i], by - radii[i], cx + radii[i], by + radii[i]), 225f, 90f, false, p)
+                      }
+                      p.style = Paint.Style.FILL; p.alpha = 255
+                      x = cx - u(8.5f) - u(6f)
+                  } else if (netType.isNotEmpty()) {
+                      p.color = textColor; p.style = Paint.Style.FILL; p.alpha = 255
+                      p.typeface = bold; p.textSize = u(12.5f); p.textAlign = Paint.Align.RIGHT
+                      c.drawText(netType, x, cy - (p.fontMetrics.ascent + p.fontMetrics.descent) / 2f, p)
+                      x -= p.measureText(netType) + u(6f)
+                  }
+
+                  // Sinyal çubukları
+                  val bwid = u(3.2f); val gap = u(1.6f)
+                  val hs = floatArrayOf(u(4.2f), u(6.9f), u(9.6f), u(12.3f))
+                  val base = cy + u(6.1f)
+                  var bx = x - (4 * bwid + 3 * gap)
+                  for (i in 0..3) {
+                      p.color = textColor; p.alpha = if (signal > i) 255 else 80
+                      c.drawRoundRect(bx, base - hs[i], bx + bwid, base, u(1.1f), u(1.1f), p)
+                      bx += bwid + gap
+                  }
+                  p.alpha = 255
+              }
+          }
+          EOF
+          cat > app/src/main/java/com/xtech/iosstatusbar/StatusBarService.kt <<'EOF'
+          package com.xtech.iosstatusbar
+
+          import android.app.*
+          import android.content.*
+          import android.graphics.Color
+          import android.graphics.PixelFormat
+          import android.net.ConnectivityManager
+          import android.net.NetworkCapabilities
+          import android.net.wifi.WifiManager
+          import android.os.*
+          import android.text.format.DateFormat
+          import android.view.Gravity
+          import android.view.WindowManager
+          import java.text.SimpleDateFormat
+          import java.util.*
+
+          class StatusBarService : Service() {
+              private lateinit var wm: WindowManager
+              private var view: IosStatusBarView? = null
+              private val h = Handler(Looper.getMainLooper())
+              private val tick = object : Runnable { override fun run() { update(); h.postDelayed(this, 5000) } }
+
+              override fun onBind(i: Intent?): IBinder? = null
+
+              override fun onStartCommand(i: Intent?, f: Int, id: Int): Int {
+                  if (i?.action == "STOP") { stopSelf(); return START_NOT_STICKY }
+                  val nm = getSystemService(NotificationManager::class.java)
+                  nm.createNotificationChannel(NotificationChannel("sb", "Status Bar", NotificationManager.IMPORTANCE_MIN))
+                  val n = Notification.Builder(this, "sb").setSmallIcon(android.R.drawable.ic_dialog_info)
+                      .setContentTitle("iOS Status Bar aktif").build()
+                  if (Build.VERSION.SDK_INT >= 34)
+                      startForeground(1, n, android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+                  else startForeground(1, n)
+
+                  wm = getSystemService(WINDOW_SERVICE) as WindowManager
+                  removeView()
+                  val id2 = resources.getIdentifier("status_bar_height", "dimen", "android")
+                  val sh = if (id2 > 0) resources.getDimensionPixelSize(id2) else (24 * resources.displayMetrics.density).toInt()
+                  val lp = WindowManager.LayoutParams(
+                      WindowManager.LayoutParams.MATCH_PARENT, sh,
+                      WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                          WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                      PixelFormat.TRANSLUCENT
+                  ).apply { gravity = Gravity.TOP or Gravity.START; y = 0 }
+                  view = IosStatusBarView(this).also { wm.addView(it, lp) }
+                  h.removeCallbacks(tick); h.post(tick)
+                  return START_STICKY
+              }
+
+              private fun netName(t: Int): String = when (t) {
+                  20 -> "5G"
+                  13, 19 -> "LTE"
+                  15, 10, 8, 9, 3, 17, 5, 6, 12, 14 -> "3G"
+                  2 -> "E"
+                  1 -> "2G"
+                  else -> ""
+              }
+
+              private fun update() {
+                  val v = view ?: return
+                  val prefs = getSharedPreferences("cfg", MODE_PRIVATE)
+                  v.textColor = if (prefs.getBoolean("white", true)) Color.WHITE else Color.BLACK
+                  val pattern = if (DateFormat.is24HourFormat(this)) "HH:mm" else "h:mm"
+                  v.timeText = SimpleDateFormat(pattern, Locale.getDefault()).format(Date())
+                  val b = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+                  if (b != null) {
+                      val lvl = b.getIntExtra(BatteryManager.EXTRA_LEVEL, 100); val sc = b.getIntExtra(BatteryManager.EXTRA_SCALE, 100)
+                      v.battery = lvl * 100 / sc
+                      val st = b.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
+                      v.charging = st == BatteryManager.BATTERY_STATUS_CHARGING || st == BatteryManager.BATTERY_STATUS_FULL
+                  }
+                  v.saver = (getSystemService(POWER_SERVICE) as PowerManager).isPowerSaveMode
+                  try {
+                      val cm = getSystemService(ConnectivityManager::class.java)
+                      val caps = cm.getNetworkCapabilities(cm.activeNetwork)
+                      if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+                          @Suppress("DEPRECATION")
+                          val rssi = (applicationContext.getSystemService(WIFI_SERVICE) as WifiManager).connectionInfo.rssi
+                          @Suppress("DEPRECATION")
+                          v.wifiLevel = WifiManager.calculateSignalLevel(rssi, 4)
+                      } else v.wifiLevel = -1
+                  } catch (e: Exception) { v.wifiLevel = -1 }
+                  try {
+                      if (checkSelfPermission(android.Manifest.permission.READ_PHONE_STATE) == android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                          val tm = getSystemService(TELEPHONY_SERVICE) as android.telephony.TelephonyManager
+                          v.signal = (tm.signalStrength?.level ?: 4).coerceIn(0, 4)
+                          v.netType = netName(tm.dataNetworkType)
+                      }
+                  } catch (e: Exception) { }
+                  v.invalidate()
+              }
+
+              private fun removeView() { view?.let { try { wm.removeView(it) } catch (_: Exception) {} }; view = null }
+              override fun onDestroy() { h.removeCallbacks(tick); removeView(); super.onDestroy() }
+          }
+          EOF
+          cat > app/src/main/java/com/xtech/iosstatusbar/MainActivity.kt <<'EOF'
+          package com.xtech.iosstatusbar
+
+          import android.app.Activity
+          import android.content.Intent
+          import android.net.Uri
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.view.Gravity
+          import android.widget.*
+
+          class MainActivity : Activity() {
+              override fun onCreate(s: Bundle?) {
+                  super.onCreate(s)
+                  val prefs = getSharedPreferences("cfg", MODE_PRIVATE)
+                  val pad = (24 * resources.displayMetrics.density).toInt()
+                  val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(pad, pad * 2, pad, pad); gravity = Gravity.CENTER_HORIZONTAL }
+                  fun sw(t: String, key: String, def: Boolean) = Switch(this).apply {
+                      text = t; isChecked = prefs.getBoolean(key, def); textSize = 16f
+                      setOnCheckedChangeListener { _, c -> prefs.edit().putBoolean(key, c).apply() }
+                  }
+                  root.addView(TextView(this).apply { text = "iOS 26 Status Bar"; textSize = 24f })
+                  root.addView(sw("Beyaz yazı (kapalıysa siyah)", "white", true))
+                  root.addView(Button(this).apply {
+                      text = "Başlat"
+                      setOnClickListener {
+                          if (!Settings.canDrawOverlays(this@MainActivity)) {
+                              startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+                          } else {
+                              if (checkSelfPermission(android.Manifest.permission.READ_PHONE_STATE) != android.content.pm.PackageManager.PERMISSION_GRANTED)
+                                  requestPermissions(arrayOf(android.Manifest.permission.READ_PHONE_STATE), 1)
+                              startForegroundService(Intent(this@MainActivity, StatusBarService::class.java))
+                          }
+                      }
+                  })
+                  root.addView(Button(this).apply {
+                      text = "Durdur"
+                      setOnClickListener { startService(Intent(this@MainActivity, StatusBarService::class.java).setAction("STOP")) }
+                  })
+                  setContentView(root)
+              }
+          }
+          EOF
+      - run: gradle assembleDebug
       - uses: actions/upload-artifact@v4
         with:
           name: IosStatusBar-apk
-          path: IosStatusBar/app/build/outputs/apk/debug/app-debug.apk
+          path: app/build/outputs/apk/debug/app-debug.apk
